@@ -1,58 +1,80 @@
 
-# Welcome to your CDK Python project!
+# SQS Dead Letter Queue Processing
 
-This is a blank project for CDK development with Python.
+This CDK project implements robust message processing with retry and Dead Letter Queue (DLQ)
+handling using AWS SQS, Lambda, SNS, and CloudWatch.
 
-The `cdk.json` file tells the CDK Toolkit how to execute your app.
+## Architecture
 
-This project is set up like a standard Python project.  The initialization
-process also creates a virtualenv within this project, stored under the `.venv`
-directory.  To create the virtualenv it assumes that there is a `python3`
-(or `python` for Windows) executable in your path with access to the `venv`
-package. If for any reason the automatic creation of the virtualenv fails,
-you can create the virtualenv manually.
+| Resource | Name | Details |
+|---|---|---|
+| Standard queue | `main-queue` | Visibility timeout 30 s, redrive after 3 failures |
+| Standard DLQ | `failed-messages` | 14-day retention |
+| FIFO queue | `main-queue-fifo.fifo` | Content-based deduplication enabled |
+| FIFO DLQ | `failed-messages-fifo.fifo` | 14-day retention |
+| Consumer Lambda | `ConsumerLambda` | Processes messages, simulates 20 % failure, partial-batch response |
+| DLQ Monitor Lambda | `DLQMonitorLambda` | Analyzes failure patterns, sends SNS alert |
+| Replay Lambda | `ReplayLambda` | Drains entire DLQ back into the main queue |
+| SNS Topic | `DLQAlertTopic` | Receives DLQ failure notifications |
 
-To manually create a virtualenv on MacOS and Linux:
+## How It Works
 
-```
-$ python -m venv .venv
-```
+1. **Consumer** receives batches of up to 10 messages from `main-queue`.  
+   Each message is processed individually — 20 % are intentionally failed.  
+   Only failed message IDs are returned (`batchItemFailures`), so successful ones are **not** retried.
 
-After the init process completes and the virtualenv is created, you can use the following
-step to activate your virtualenv.
+2. After a message fails **3 times** SQS automatically moves it to `failed-messages` (DLQ).
 
-```
-$ source .venv/bin/activate
-```
+3. **DLQ Monitor** is triggered when new messages appear in `failed-messages`.  
+   It logs each failure, counts retry-exhaustion vs partial-failure patterns, then publishes an SNS alert.
 
-If you are a Windows platform, you would activate the virtualenv like this:
+4. **Replay Lambda** can be invoked manually to drain the entire DLQ back into `main-queue` for reprocessing.
 
-```
-% .venv\Scripts\activate.bat
-```
+## Deployment
 
-Once the virtualenv is activated, you can install the required dependencies.
-
-```
-$ pip install -r requirements.txt
-```
-
-At this point you can now synthesize the CloudFormation template for this code.
-
-```
-$ cdk synth
+```bash
+pip install -r requirements.txt
+cdk synth      # validate the template
+cdk deploy     # deploy to AWS
 ```
 
-To add additional dependencies, for example other CDK libraries, just add
-them to your `requirements.txt` file and rerun the `python -m pip install -r requirements.txt`
-command.
+> If you hit the IAM-role quota (1 000 roles per account) you will need to delete unused roles
+> or request a quota increase before deploying.
 
-## Useful commands
+## Sending Test Messages
 
- * `cdk ls`          list all stacks in the app
- * `cdk synth`       emits the synthesized CloudFormation template
- * `cdk deploy`      deploy this stack to your default AWS account/region
- * `cdk diff`        compare deployed stack with current state
- * `cdk docs`        open CDK documentation
+`send_messages.py` resolves queue URLs automatically from your AWS configuration — no manual edits needed.
 
-Enjoy!
+```bash
+python send_messages.py
+```
+
+This sends 100 messages to `main-queue` and 100 to `main-queue-fifo.fifo`.
+
+## Monitoring
+
+- **CloudWatch Logs**: each Lambda writes to its own log group (`/aws/lambda/<function-name>`, 1-week retention).
+- **SNS Alerts**: subscribe an email address to the `DLQAlertTopic` to receive DLQ failure notifications.
+
+## Replaying DLQ Messages
+
+Invoke the Replay Lambda from the AWS Console or CLI:
+
+```bash
+aws lambda invoke \
+  --function-name <ReplayLambdaName from CDK outputs> \
+  --payload '{}' \
+  response.json
+cat response.json
+```
+
+The Lambda pages through the entire DLQ (10 messages at a time), re-sends each to `main-queue`,
+and deletes it from the DLQ.
+
+## Success Criteria
+
+- [x] Failed messages move to DLQ after 3 attempts
+- [x] DLQ Monitor Lambda triggers on new DLQ messages and sends SNS alert
+- [x] Replay Lambda drains DLQ back to main queue
+- [x] Partial-batch response ensures successfully-processed messages are never retried
+- [x] FIFO queue version with content-based deduplication
